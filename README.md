@@ -2,7 +2,7 @@
 
 A TensorFlow/Keras implementation of a dual-branch, multiscale fusion network for terrain clutter backscatter prediction.
 
-The network takes a digital elevation model (DEM), grazing angle (GA), and shadowing probability (SP) as inputs and predicts a single-channel backscatter map at the same spatial resolution.
+The network takes a digital elevation model (DEM), grazing angle (GA), and shadowing proportion (SP) as inputs and predicts a single-channel backscatter map at the same spatial resolution.
 
 1. Network Architecture
 DualScatNet contains two independent feature extraction branches:
