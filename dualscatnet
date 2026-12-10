@@ -1,0 +1,192 @@
+"""
+DualScat-Net implementation (TensorFlow/Keras, NHWC).
+
+"""
+import tensorflow as tf
+from tensorflow.keras import layers, Model
+
+
+@tf.keras.utils.register_keras_serializable(package="DualScatNet")
+class DeformableConv2D(layers.Layer):
+    def __init__(self, filters, kernel_size=3, modulated=False, **kwargs):
+        super().__init__(**kwargs)
+        if kernel_size < 1 or kernel_size % 2 != 1:
+            raise ValueError("kernel_size must be a positive odd integer")
+        self.filters = int(filters)
+        self.kernel_size = int(kernel_size)
+        self.modulated = bool(modulated)
+        self.offset_conv = layers.Conv2D(
+            kernel_size ** 2 * (3 if modulated else 2), kernel_size,
+            padding="same", kernel_initializer="zeros", bias_initializer="zeros",
+            name="offsets")
+
+    def build(self, input_shape):
+        self.kernel = self.add_weight(
+            name="kernel", shape=(self.kernel_size ** 2, int(input_shape[-1]), self.filters),
+            initializer="glorot_uniform", trainable=True)
+        self.bias = self.add_weight(name="bias", shape=(self.filters,),
+                                    initializer="zeros", trainable=True)
+        super().build(input_shape)
+
+    def call(self, x):
+        shape = tf.shape(x)
+        b, h, w = shape[0], shape[1], shape[2]
+        k = self.kernel_size ** 2
+        raw = self.offset_conv(x)
+        offsets = tf.reshape(raw[..., :2*k], [b, h, w, k, 2])
+        gy, gx = tf.meshgrid(tf.range(h), tf.range(w), indexing="ij")
+        radius = self.kernel_size // 2
+        ky, kx = tf.meshgrid(tf.range(-radius, radius+1),
+                             tf.range(-radius, radius+1), indexing="ij")
+        y = tf.cast(gy[None, ..., None] + tf.reshape(ky, [1, 1, 1, k]), x.dtype)
+        z = tf.cast(gx[None, ..., None] + tf.reshape(kx, [1, 1, 1, k]), x.dtype)
+        y, z = y + offsets[..., 0], z + offsets[..., 1]
+        y0, z0 = tf.floor(y), tf.floor(z)
+        dy, dx = y-y0, z-z0
+        batch = tf.broadcast_to(tf.reshape(tf.range(b), [b, 1, 1, 1]), [b, h, w, k])
+
+        def gather(yy, xx):
+            iy, ix = tf.cast(yy, tf.int32), tf.cast(xx, tf.int32)
+            valid = (iy >= 0) & (iy < h) & (ix >= 0) & (ix < w)
+            indices = tf.stack([batch, tf.clip_by_value(iy, 0, h-1),
+                                tf.clip_by_value(ix, 0, w-1)], axis=-1)
+            return tf.gather_nd(x, indices) * tf.cast(valid[..., None], x.dtype)
+
+        sampled = (gather(y0, z0) * ((1-dy)*(1-dx))[..., None]
+                   + gather(y0, z0+1) * ((1-dy)*dx)[..., None]
+                   + gather(y0+1, z0) * (dy*(1-dx))[..., None]
+                   + gather(y0+1, z0+1) * (dy*dx)[..., None])
+        if self.modulated:
+            sampled *= tf.sigmoid(raw[..., 2*k:])[..., None]
+        return tf.einsum("bhwkc,kco->bhwo", sampled, self.kernel) + self.bias
+
+    def compute_output_shape(self, input_shape):
+        return tuple(input_shape[:-1]) + (self.filters,)
+
+    def get_config(self):
+        return dict(super().get_config(), filters=self.filters,
+                    kernel_size=self.kernel_size, modulated=self.modulated)
+
+
+@tf.keras.utils.register_keras_serializable(package="DualScatNet")
+class Laplacian(layers.Layer):
+    def call(self, x):
+        kernel = tf.constant([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]], x.dtype)
+        kernel = tf.tile(kernel[:, :, None, None], [1, 1, tf.shape(x)[-1], 1])
+        return tf.nn.depthwise_conv2d(x, kernel, [1, 1, 1, 1], "SAME")
+
+
+@tf.keras.utils.register_keras_serializable(package="DualScatNet")
+class ResizeLike(layers.Layer):
+    def call(self, inputs):
+        return tf.image.resize(inputs[0], tf.shape(inputs[1])[1:3], method="bilinear")
+
+    def compute_output_shape(self, shapes):
+        return (shapes[0][0], shapes[1][1], shapes[1][2], shapes[0][-1])
+
+
+def mtce(x, name, modulated=False):
+    c = int(x.shape[-1])
+    a = layers.Conv2D(c, 1, name=name+"_A")(x)
+    b = layers.Conv2D(c, 1, name=name+"_B")(x)
+    d3 = DeformableConv2D(c, 3, modulated, name=name+"_DConv3")(x)
+    d5 = DeformableConv2D(c, 5, modulated, name=name+"_DConv5")(x)
+    context = layers.Concatenate(name=name+"_concat")([b, d3, d5])
+    mask = layers.Conv2D(c, 1, activation="sigmoid", name=name+"_mask")(context)
+    return layers.Add(name=name+"_out")([x, layers.Multiply()([a, mask])])
+
+
+def clde(x, name):
+    c = int(x.shape[-1])
+    a = layers.Conv2D(c, (1, 3), padding="same", name=name+"_A")(x)
+    b = layers.Conv2D(c, (3, 1), padding="same", name=name+"_B")(x)
+    gate = layers.Conv2D(c, 1, activation="sigmoid", name=name+"_mask")(
+        layers.Multiply()([a, b]))
+    edge = Laplacian(name=name+"_laplacian")(x)
+    return layers.Add(name=name+"_out")([x, layers.Multiply()([edge, gate])])
+
+
+def dgf(terrain, geometry, name):
+    c = int(terrain.shape[-1])
+    difference = layers.Subtract(name=name+"_difference")([terrain, geometry])
+    middle = layers.Conv2D(c, 3, padding="same", name=name+"_middle")(difference)
+    wd = layers.Conv2D(c, 1, activation="sigmoid", name=name+"_Wd")(middle)
+    wg = layers.Conv2D(c, 1, activation="sigmoid", name=name+"_Wg")(middle)
+    return layers.Add(name=name+"_out")([
+        layers.Multiply()([terrain, wd]), layers.Multiply()([geometry, wg])])
+
+
+def conv_block(x, channels, name):
+    x = layers.Conv2D(channels, 3, padding="same", use_bias=False, name=name+"_conv")(x)
+    x = layers.BatchNormalization(name=name+"_bn")(x)
+    return layers.ReLU(name=name+"_relu")(x)
+
+
+def DualScatNet(input_shape_top=(128, 128, 1), input_shape_bottom=(128, 128, 2),
+                channels=(32, 64, 128, 256, 512), modulated_dconv=False):
+    if (len(input_shape_top) != 3 or len(input_shape_bottom) != 3
+            or input_shape_top[:2] != input_shape_bottom[:2]
+            or input_shape_top[-1] != 1 or input_shape_bottom[-1] != 2):
+        raise ValueError("Inputs must be aligned (H,W,1) DEM and (H,W,2) GA/SP")
+    if len(channels) != 5 or any(c < 1 for c in channels):
+        raise ValueError("Exactly five positive channel widths are required")
+    if any(v is not None and (v < 16 or v % 16) for v in input_shape_top[:2]):
+        raise ValueError("H and W must be positive multiples of 16 (or None)")
+    dem = layers.Input(input_shape_top, name="DEM")
+    geo = layers.Input(input_shape_bottom, name="GA_SP")
+
+    def encode(x, prefix):
+        result = []
+        for i, c in enumerate(channels, 1):
+            if i > 1:
+                x = layers.MaxPooling2D(2, name=prefix+"_pool"+str(i))(x)
+            x = conv_block(x, c, prefix+"_C"+str(i))
+            result.append(x)
+        return result
+
+    terrain, geometry = encode(dem, "terrain"), encode(geo, "geometry")
+    td, gd = terrain[4], geometry[4]
+    fused = [dgf(td, gd, "DGF5")]
+    for index in (3, 2, 1):
+        level = str(index+1)
+        tu = ResizeLike(name="terrain_up"+level)([td, terrain[index]])
+        gu = ResizeLike(name="geometry_up"+level)([gd, geometry[index]])
+        tu = layers.Conv2D(channels[index], 1, name="terrain_align"+level)(tu)
+        gu = layers.Conv2D(channels[index], 1, name="geometry_align"+level)(gu)
+        td = layers.Add(name="terrain_E"+level)([
+            tu, mtce(terrain[index], "MTCE"+level, modulated_dconv)])
+        gd = layers.Add(name="geometry_E"+level)([gu, clde(geometry[index], "CLDE"+level)])
+        fused.append(dgf(td, gd, "DGF"+level))
+    aligned = [ResizeLike(name="head_resize"+str(i))([f, dem]) for i, f in enumerate(fused)]
+    output = layers.Conv2D(1, 1, activation=None, name="backscatter")(
+        layers.Concatenate(name="head_concat")(aligned))
+    return Model([dem, geo], output, name="DualScatNet_corrected")
+
+
+@tf.keras.utils.register_keras_serializable(package="DualScatNet")
+class HybridLoss(tf.keras.losses.Loss):
+    def __init__(self, edge_weight=0.5, reduction="sum_over_batch_size", name="hybrid_loss"):
+        super().__init__(reduction=reduction, name=name)
+        self.edge_weight = float(edge_weight)
+
+    def call(self, y_true, y_pred):
+        y_pred = tf.convert_to_tensor(y_pred)
+        y_true = tf.cast(y_true, y_pred.dtype)
+        mae = tf.reduce_mean(tf.abs(y_true-y_pred), axis=[1, 2, 3])
+        delta = tf.abs(tf.image.sobel_edges(y_true)-tf.image.sobel_edges(y_pred))
+        edge = tf.reduce_mean(tf.reduce_sum(delta, axis=-1), axis=[1, 2, 3])
+        return mae + self.edge_weight * edge
+
+    def get_config(self):
+        return dict(super().get_config(), edge_weight=self.edge_weight)
+
+
+def compile_model(model, learning_rate=6e-5):
+    model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate),
+                  loss=HybridLoss(0.5), metrics=[tf.keras.metrics.MeanAbsoluteError(name="mae"),
+                                               tf.keras.metrics.RootMeanSquaredError(name="rmse")])
+    return model
+
+
+if __name__ == "__main__":
+    DualScatNet().summary()
