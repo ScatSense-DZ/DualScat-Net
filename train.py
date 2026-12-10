@@ -1,14 +1,8 @@
-"""Train DualScatNet using the sample IDs in dataset/train.txt and val.txt.
 
+"""Train DualScatNet using the sample IDs in dataset/train.txt.
 python train.py --output runs/run01
-python train.py --data-dir /path/to/dataset --output runs/run02
-Explicit --train/--val paths may be TXT index files or the original NPZ format.
-Each TXT line is a sample filename stem, e.g. 1001 (1001.mat is also accepted).
-MAT layout: dem/<ID>.mat, graz/<ID>.mat, shadow/<ID>.mat, sig_aiem/<ID>.mat;
-each file stores its 2-D patch in the variable "data". Geometry order: GA, SP.
-Only sig_aiem is normalized by dividing by -70; DEM, GA and SP are unchanged.
-The same fixed rule applies to training/validation. test.txt is reserved for testing.
 """
+
 import argparse
 import json
 from pathlib import Path
@@ -21,7 +15,7 @@ SIG_DIVISOR = -70.0
 
 
 def read_indices(index_path):
-    """Read filename stems in TXT order, without treating IDs as row offsets."""
+    """Read filename stems in TXT order."""
     index_path = Path(index_path)
     indices, seen = [], set()
     with index_path.open("r", encoding="utf-8-sig") as stream:
@@ -46,7 +40,6 @@ def read_indices(index_path):
 
 
 def load_mat_patch(path):
-    """Load the data field only; ignore cleanInfo and other MAT metadata."""
     if not path.is_file():
         raise FileNotFoundError("Missing sample file: {}".format(path))
     contents = loadmat(str(path), variable_names=["data"])
@@ -65,7 +58,6 @@ def load_mat_patch(path):
 
 
 def load_indexed_arrays(index_path, data_dir=None):
-    """Match all four modalities by ID and return DEM, GA/SP, target in NHWC."""
     index_path = Path(index_path)
     data_dir = Path(data_dir) if data_dir is not None else index_path.parent
     indices = read_indices(index_path)
@@ -91,7 +83,6 @@ def load_indexed_arrays(index_path, data_dir=None):
 
 
 def load_arrays(path, data_dir=None):
-    """Load indexed MAT patches or the original aligned NPZ arrays."""
     path = Path(path)
     if path.suffix.lower() == ".txt":
         arrays = load_indexed_arrays(path, data_dir)
@@ -111,22 +102,16 @@ def load_arrays(path, data_dir=None):
 
 
 def fit_normalization(arrays):
-    """Return fixed scaling rules; arrays is kept for API compatibility.
-
-    No data statistics are fitted. DEM, GA and SP retain their original values.
-    """
     return [{"method": "identity"},
             {"method": "identity", "channels": ["GA", "SP"]},
             {"method": "divide", "divisor": SIG_DIVISOR}]
 
 
 def normalize(arrays, stats):
-    """Only scale sig_aiem: sig_normalized = sig_aiem / (-70)."""
     return [arrays[0], arrays[1], arrays[2] / np.float32(stats[2]["divisor"])]
 
 
 def denormalize_target(prediction, stats):
-    """Restore sig_aiem to its original scale: sig = prediction * (-70)."""
     return prediction * np.float32(stats[2]["divisor"])
 
 
@@ -135,9 +120,9 @@ def main():
     parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR),
                         help="Dataset root containing MAT subfolders and index TXT files")
     parser.add_argument("--train", default=None,
-                        help="Training TXT/NPZ path; defaults to <data-dir>/train.txt")
+                        help="Training TXT path; defaults to <data-dir>/train.txt")
     parser.add_argument("--val", default=None,
-                        help="Validation TXT/NPZ path; defaults to <data-dir>/val.txt")
+                        help="Validation TXT path; defaults to <data-dir>/val.txt")
     parser.add_argument("--output", required=True, help="New run directory; must not exist")
     parser.add_argument("--epochs", type=int, default=400)
     parser.add_argument("--batch-size", type=int, default=64)
